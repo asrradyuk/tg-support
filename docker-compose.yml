@@ -1,0 +1,24 @@
+services:
+  api:
+    build: ./api
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN}
+      OPERATOR_IDS: ${OPERATOR_IDS}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN}
+      DATABASE_URL: sqlite:////data/support.db
+    volumes:
+      - db:/data
+    ports:
+      - "8000:8000"
+
+  bot:
+    build: ./bot
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN}
+      API_URL: http://api:8000
+    depends_on:
+      - api
+
+volumes:
+  db:
