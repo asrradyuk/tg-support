@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .. import models, telegram
@@ -12,13 +12,6 @@ router = APIRouter(prefix="/chats", tags=["operator"])
 
 def _name(user: models.User) -> str:
     return user.first_name or (f"@{user.username}" if user.username else str(user.id))
-
-
-def _get(db: Session, chat_id: int) -> models.Chat:
-    chat = db.get(models.Chat, chat_id)
-    if chat is None:
-        raise HTTPException(404, "no such chat")
-    return chat
 
 
 @router.get("", response_model=list[ChatOut])
@@ -54,7 +47,9 @@ def get_chat(
     op: int = Depends(operator),
     db: Session = Depends(get_session),
 ):
-    chat = _get(db, chat_id)
+    chat = db.get(models.Chat, chat_id)
+    if chat is None:
+        raise HTTPException(404, "no such chat")
     msgs = [m for m in chat.messages if m.id > after]
     return ChatDetail(
         id=chat.id,
@@ -65,6 +60,35 @@ def get_chat(
     )
 
 
+@router.post("/{chat_id}/claim")
+def claim(chat_id: int, op: int = Depends(operator), db: Session = Depends(get_session)):
+    res = db.execute(
+        update(models.Chat)
+        .where(models.Chat.id == chat_id)
+        .where(models.Chat.assigned_operator_id.is_(None))
+        .values(assigned_operator_id=op, status=models.IN_PROGRESS)
+    )
+    db.commit()
+    if res.rowcount == 0:
+        chat = db.get(models.Chat, chat_id)
+        if chat is None:
+            raise HTTPException(404, "no such chat")
+        if chat.assigned_operator_id == op:
+            return {"ok": True}
+        raise HTTPException(409, "already taken by another operator")
+    return {"ok": True}
+
+
+@router.post("/{chat_id}/release")
+def release(chat_id: int, op: int = Depends(operator), db: Session = Depends(get_session)):
+    chat = _owned(db, chat_id, op)
+    chat.assigned_operator_id = None
+    if chat.status == models.IN_PROGRESS:
+        chat.status = models.OPEN
+    db.commit()
+    return {"ok": True}
+
+
 @router.post("/{chat_id}/messages", response_model=MessageOut)
 async def send(
     chat_id: int,
@@ -72,11 +96,9 @@ async def send(
     op: int = Depends(operator),
     db: Session = Depends(get_session),
 ):
-    chat = _get(db, chat_id)
+    chat = _owned(db, chat_id, op)
     if chat.status == models.CLOSED:
         raise HTTPException(409, "chat is closed")
-    if chat.status == models.OPEN:
-        chat.status = models.IN_PROGRESS
 
     msg = models.Message(chat_id=chat.id, sender="operator", operator_id=op, text=body.text)
     db.add(msg)
@@ -89,7 +111,16 @@ async def send(
 
 @router.post("/{chat_id}/close")
 def close(chat_id: int, op: int = Depends(operator), db: Session = Depends(get_session)):
-    chat = _get(db, chat_id)
+    chat = _owned(db, chat_id, op)
     chat.status = models.CLOSED
     db.commit()
     return {"ok": True}
+
+
+def _owned(db: Session, chat_id: int, op: int) -> models.Chat:
+    chat = db.get(models.Chat, chat_id)
+    if chat is None:
+        raise HTTPException(404, "no such chat")
+    if chat.assigned_operator_id != op:
+        raise HTTPException(403, "claim the chat first")
+    return chat
